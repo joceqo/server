@@ -61,6 +61,7 @@ from music_assistant.constants import (
     ATTR_GROUP_MEMBERS,
     ATTR_LAST_POLL,
     ATTR_PREVIOUS_VOLUME,
+    ATTR_SLEEP_TIMER_END_TIME,
     CONF_AUTO_PLAY,
     CONF_ENTRY_ANNOUNCE_VOLUME,
     CONF_ENTRY_ANNOUNCE_VOLUME_MAX,
@@ -220,6 +221,7 @@ class PlayerController(CoreController):
         self._player_throttlers: dict[str, Throttler] = {}
         self._player_command_locks: dict[str, asyncio.Lock] = {}
         self._sync_groups: SyncGroupController = SyncGroupController(self)
+        self._sleep_timer_tasks: dict[str, asyncio.Task[None]] = {}
 
     async def setup(self, config: CoreConfig) -> None:
         """Async initialize of module."""
@@ -229,6 +231,8 @@ class PlayerController(CoreController):
         """Cleanup on exit."""
         if self._poll_task and not self._poll_task.done():
             self._poll_task.cancel()
+        for task in self._sleep_timer_tasks.values():
+            task.cancel()
 
     async def on_provider_loaded(self, provider: PlayerProvider) -> None:
         """Handle logic when a provider is loaded."""
@@ -864,6 +868,82 @@ class PlayerController(CoreController):
             async with self._player_throttlers[player_id]:
                 assert player_control.mute_set is not None
                 await player_control.mute_set(muted)
+
+    @api_command("players/cmd/set_sleep_timer")
+    async def cmd_set_sleep_timer(self, player_id: str, seconds: int) -> None:
+        """Set a sleep timer for the given player.
+
+        After the specified duration, playback will be stopped on the player.
+
+        :param player_id: player_id of the player to handle the command.
+        :param seconds: number of seconds until playback should stop.
+        """
+        player = self.get(player_id, True)
+        assert player is not None  # for type checking
+        if seconds <= 0:
+            msg = "Sleep timer duration must be a positive number of seconds"
+            raise PlayerCommandFailed(msg)
+        # Cancel any existing sleep timer for this player
+        if player_id in self._sleep_timer_tasks:
+            self._sleep_timer_tasks[player_id].cancel()
+            with suppress(asyncio.CancelledError):
+                await self._sleep_timer_tasks[player_id]
+        # Store the end time in player's extra_data for frontend display
+        end_time = time.time() + seconds
+        player.extra_data[ATTR_SLEEP_TIMER_END_TIME] = end_time
+        player.update_state()
+
+        async def _sleep_timer_task() -> None:
+            """Background task that waits and then stops the player."""
+            try:
+                await asyncio.sleep(seconds)
+                self.logger.info(
+                    "Sleep timer expired for player %s - stopping playback",
+                    player.display_name,
+                )
+                await self.cmd_stop(player_id)
+            except asyncio.CancelledError:
+                self.logger.debug("Sleep timer cancelled for player %s", player.display_name)
+            finally:
+                player.extra_data.pop(ATTR_SLEEP_TIMER_END_TIME, None)
+                self._sleep_timer_tasks.pop(player_id, None)
+                player.update_state()
+
+        self._sleep_timer_tasks[player_id] = self.mass.create_task(_sleep_timer_task())
+        self.logger.info(
+            "Sleep timer set for player %s: %d seconds", player.display_name, seconds
+        )
+
+    @api_command("players/cmd/cancel_sleep_timer")
+    async def cmd_cancel_sleep_timer(self, player_id: str) -> None:
+        """Cancel an active sleep timer for the given player.
+
+        :param player_id: player_id of the player to cancel the sleep timer for.
+        """
+        player = self.get(player_id, True)
+        assert player is not None  # for type checking
+        if player_id not in self._sleep_timer_tasks:
+            self.logger.debug("No active sleep timer for player %s", player.display_name)
+            return
+        self._sleep_timer_tasks[player_id].cancel()
+        with suppress(asyncio.CancelledError):
+            await self._sleep_timer_tasks[player_id]
+        self.logger.info("Sleep timer cancelled for player %s", player.display_name)
+
+    @api_command("players/get_sleep_timer")
+    def get_sleep_timer(self, player_id: str) -> dict[str, float] | None:
+        """Get the sleep timer status for the given player.
+
+        :param player_id: player_id of the player to get sleep timer status for.
+        :return: dict with remaining_seconds and end_time, or None if no timer is active.
+        """
+        player = self.get(player_id, True)
+        assert player is not None  # for type checking
+        end_time = player.extra_data.get(ATTR_SLEEP_TIMER_END_TIME)
+        if end_time is None or player_id not in self._sleep_timer_tasks:
+            return None
+        remaining = max(0.0, end_time - time.time())
+        return {"remaining_seconds": remaining, "end_time": end_time}
 
     @api_command("players/cmd/play_announcement")
     @handle_player_command(lock=True)
